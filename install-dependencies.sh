@@ -9,6 +9,11 @@
 #   ./install-dependencies.sh                                  # eigener vendor-Baum
 #   ./install-dependencies.sh --all                            # inkl. optionaler Pakete
 #   ./install-dependencies.sh --vendor-root /pfad/zum/deployment   # zusaetzlicher Baum
+#   ./install-dependencies.sh --strict                         # Exit 3, wenn etwas scheitert
+#
+# Exit-Codes: 0 = durchgelaufen (was scheiterte, nennt die Schlusszeile),
+# 1 = nicht ausfuehrbar (jq oder Konfiguration fehlt), 2 = falscher Aufruf,
+# 3 = nur mit --strict: mindestens eine Abhaengigkeit fehlt.
 #
 # Hinweis: Ohne --vendor-root wird nur das vendor/ oberhalb des Skript-Ortes
 # gescannt. Deployments mit eigenem vendor/ (webservice, worker) muessen entweder
@@ -33,20 +38,53 @@ export INSTALL_DEPS_RUNNING=1
 #   Deployment mit eigenem vendor/ (webservice, worker) bliebe sonst unversorgt und
 #   liefe auf eine andere Toolkit-Version als der Baum, in dem das Skript liegt.
 #   Mehrfach angebbar, akzeptiert Repo-Wurzel oder vendor/ direkt.
+# --strict: Mit Exit 3 enden, wenn eine Abhaengigkeit nicht installiert werden konnte.
+#   Ohne den Schalter bleibt es bei der Meldung und Exit 0: Die Aufrufer (deploy.sh,
+#   CI) laufen mit "set -e" und braechen sonst mitten im Ausrollen ab.
+show_help() {
+  cat << 'HELP'
+Verwendung: install-dependencies.sh [OPTIONEN]
+
+Installiert die Pakete, JARs und Werkzeuge aus den *executables.json neben dem
+Skript (../config) und in den vendor-Paketen.
+
+Optionen:
+  --all                 auch optionale Pakete (required=false)
+  --vendor-root PFAD    zusaetzlicher Baum mit eigenem vendor/ (mehrfach angebbar)
+  --strict              mit Exit 3 enden, wenn etwas nicht installiert werden konnte
+  -h, --help            diese Hilfe
+
+Umgebung: GITHUB_TOKEN (optional, gegen das Rate-Limit der GitHub-API),
+CONFIG_DIR (anderer Ort der eigenen *executables.json).
+
+Exit-Codes: 0 = durchgelaufen, 1 = nicht ausfuehrbar, 2 = falscher Aufruf,
+            3 = nur mit --strict: mindestens eine Abhaengigkeit fehlt
+HELP
+}
+
 INSTALL_ALL=0
+STRICT=0
 EXTRA_VENDOR_ROOTS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --all) INSTALL_ALL=1 ;;
+    --strict) STRICT=1 ;;
     --vendor-root)
       shift
-      [[ $# -gt 0 ]] || { echo "--vendor-root benoetigt einen Pfad"; exit 1; }
+      [[ $# -gt 0 ]] || { echo "FEHLER: --vendor-root benoetigt einen Pfad" >&2; exit 2; }
       EXTRA_VENDOR_ROOTS+=("$1")
       ;;
     --vendor-root=*) EXTRA_VENDOR_ROOTS+=("${1#*=}") ;;
+    -h|--help) show_help; exit 0 ;;
+    *) echo "FEHLER: Unbekannte Option: $1 (--help zeigt die Optionen)" >&2; exit 2 ;;
   esac
   shift
 done
+
+# Den Token sieht nur der Aufruf der GitHub-API (github_api): weder die
+# Prozessliste noch die Umgebung von apt, pip, npm oder eines Installers.
+GITHUB_API_TOKEN="${GITHUB_TOKEN:-}"
+unset GITHUB_TOKEN
 
 if [[ "$INSTALL_ALL" -eq 1 ]]; then
   echo "Modus: ALLE Pakete (inkl. optionaler)"
@@ -60,6 +98,17 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_DIR="${CONFIG_DIR:-$SCRIPT_DIR/../config}"      # override moeglich
 JQ=$(command -v jq) || { echo "jq noetig - sudo apt install jq"; exit 1; }
+
+# Downloads landen hier und kommen erst geprueft an ihren Ort (place_file)
+WORK_DIR=$(mktemp -d)
+trap 'rm -rf -- "$WORK_DIR"' EXIT
+
+# Was nicht installiert werden konnte - die Schlusszeile nennt es. Ein
+# Fehlschlag bricht den Lauf nicht ab, die uebrigen Werkzeuge kommen trotzdem.
+FAILURES=()
+note_failure() {
+  FAILURES+=("$1")
+}
 
 # pip-Feature einmalig pruefen (Performance bei vielen Pip-Paketen)
 PIP_BREAK_SYSTEM_PACKAGES=""
@@ -139,7 +188,7 @@ diagnose_releaseinfo_change() {
     esac
   done
   option=$(printf '%s\n' $option | sort -u | tr '\n' ' ')
-  if printf '%s\n' "$lines" | grep -qi "deprecated"; then
+  if grep -qi "deprecated" <<< "$lines"; then
     deprecated=1
   fi
 
@@ -156,27 +205,28 @@ diagnose_releaseinfo_change() {
 
 safe_apt_update            # einmal zu Beginn
 
-# Hilfsfunktion: Installer sicherstellen
+# Hilfsfunktion: Installer sicherstellen. Hier und in install_package jeden
+# Schritt selbst pruefen: Beide laufen links von "||", dort gilt "set -e" nicht.
 ensure_installer() {
   local installer="$1"
   case "$installer" in
     pipx)
       if ! command -v pipx &>/dev/null; then
         echo "pipx nicht gefunden - installiere pipx..."
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y pipx || sudo pip3 install pipx
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y pipx || sudo pip3 install pipx || return 1
         pipx ensurepath 2>/dev/null || true
       fi
       ;;
     pip|pip3)
       if ! command -v pip3 &>/dev/null; then
         echo "pip3 nicht gefunden - installiere python3-pip..."
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-pip
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-pip || return 1
       fi
       ;;
     npm)
       if ! command -v npm &>/dev/null; then
         echo "npm nicht gefunden - installiere nodejs npm..."
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs npm
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs npm || return 1
       fi
       ;;
   esac
@@ -221,7 +271,7 @@ pipx_install_or_repair() {
   sudo "${env[@]}" pipx install --force "$package"
 }
 
-# Hilfsfunktion: Paket mit Installer installieren
+# Hilfsfunktion: Paket mit Installer installieren. Rueckgabe ungleich 0 = fehlt weiter.
 install_package() {
   local installer="$1"
   local package="$2"
@@ -240,38 +290,39 @@ install_package() {
     apt|apt-get|"")
       if ! dpkg -s "$package" &>/dev/null; then
         echo "  [apt] Installiere: $package"
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "$package" || echo "!!! $package nicht verfuegbar !!!"
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "$package" || { echo "!!! $package nicht verfuegbar !!!"; return 1; }
       fi
       ;;
     pip|pip3)
-      ensure_installer pip
+      ensure_installer pip || return 1
       if ! pip3 show "$package" &>/dev/null; then
         echo "  [pip] Installiere: $package (systemweit)"
         # --break-system-packages fuer neuere pip (23.0+), sonst ohne
         if pip_supports_break_system_packages; then
-          sudo pip3 install "$package" --break-system-packages
+          sudo pip3 install "$package" --break-system-packages || return 1
         else
-          sudo pip3 install "$package"
+          sudo pip3 install "$package" || return 1
         fi
       fi
       ;;
     pipx)
-      ensure_installer pipx
+      ensure_installer pipx || return 1
       if pipx_package_usable "$package" "$path"; then
         echo "  [OK] $package bereits installiert"
       else
-        pipx_install_or_repair "$package"
+        pipx_install_or_repair "$package" || return 1
       fi
       ;;
     npm)
-      ensure_installer npm
+      ensure_installer npm || return 1
       if ! npm list -g "$package" &>/dev/null; then
         echo "  [npm] Installiere: $package"
-        sudo npm install -g "$package"
+        sudo npm install -g "$package" || return 1
       fi
       ;;
     *)
       echo "  [WARN] Unbekannter Installer: $installer fuer $package"
+      return 1
       ;;
   esac
 }
@@ -285,14 +336,18 @@ inject_pipx_dependencies() {
   for dep in "${deps[@]}"; do
     [[ -z "$dep" ]] && continue
     echo "  [pipx inject] $dep -> $package"
-    sudo PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin pipx inject "$package" "$dep" 2>/dev/null || \
+    sudo PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin pipx inject "$package" "$dep" 2>/dev/null || {
       echo "    (Warnung: inject fehlgeschlagen fuer $dep)"
+      note_failure "$dep (pipx inject in $package)"
+    }
   done
 }
 
 pip_supports_break_system_packages() {
   if [[ -z "$PIP_BREAK_SYSTEM_PACKAGES" ]]; then
-    if pip3 install --help 2>&1 | grep -q "break-system-packages"; then
+    # Keine Pipe: grep -q beendet sich beim Treffer, pip3 scheiterte dann am
+    # geschlossenen Ausgang, und mit pipefail hiesse das "kennt die Option nicht"
+    if grep -q "break-system-packages" <<< "$(pip3 install --help 2>&1)"; then
       PIP_BREAK_SYSTEM_PACKAGES="yes"
     else
       PIP_BREAK_SYSTEM_PACKAGES="no"
@@ -327,7 +382,7 @@ process_package_configs() {
             continue
           fi
           SEEN_PKG["$pkg"]=1
-          install_package "$installer" "$pkg" "$path"
+          install_package "$installer" "$pkg" "$path" || note_failure "$pkg ($installer)"
         done
       done < <($JQ -r --arg sec "$section" --argjson all "$INSTALL_ALL" '
         (.[$sec]? // {}) | to_entries[] |
@@ -364,6 +419,14 @@ process_dependency_configs() {
   done
 }
 
+# Fragt die GitHub-API. Der Token geht ueber stdin an curl (--config -), nie
+# ueber die Kommandozeile: Die liest jeder lokale Benutzer aus der Prozessliste.
+github_api() {
+  local header=""
+  [[ -n "$GITHUB_API_TOKEN" ]] && header="header = \"Authorization: Bearer ${GITHUB_API_TOKEN}\""
+  printf '%s\n' "$header" | curl -fsSL --max-time 30 --config - -H "Accept: application/vnd.github+json" "$1"
+}
+
 # Loest GitHub-Release-Seiten in direkte Asset-Download-URLs auf.
 # Unterstuetzt: .../releases, .../releases/latest, .../releases/tag/<tag>
 # Direkte Links (auch .../releases/download/...) werden unveraendert zurueckgegeben.
@@ -384,11 +447,8 @@ resolve_download_url() {
     return 0
   fi
 
-  local auth=()
-  [[ -n "${GITHUB_TOKEN:-}" ]] && auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
-
   local assets
-  assets=$(curl -fsSL --max-time 30 "${auth[@]}" -H "Accept: application/vnd.github+json" "$api" | $JQ -r '.assets[]?.browser_download_url') || return 1
+  assets=$(github_api "$api" | $JQ -r '.assets[]?.browser_download_url') || return 1
   [[ -z "$assets" ]] && return 1
 
   local asset
@@ -421,8 +481,64 @@ jar_matches_sha256() {
   [[ "$(sha256sum "$file" 2>/dev/null | awk '{print $1}')" == "$expected" ]]
 }
 
+# Fuehrt einen Befehl mit sudo aus, wenn der naechste existierende Elternordner
+# des Ziels nicht beschreibbar ist. So laufen Tests und Nutzer-Prefixe ohne root.
+run_for_target() {
+  local target="$1"
+  shift
+  local probe="$target"
+  while [[ ! -e "$probe" && "$probe" != "/" ]]; do
+    probe="$(dirname "$probe")"
+  done
+  if [[ -w "$probe" ]]; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+# Legt eine fertig geladene und gepruefte Datei an ihren Ort (0755): erst
+# daneben, dann umbenennen. Bis dahin bleibt stehen, was schon da ist; eine
+# halbe Datei steht nie unter dem Namen des Werkzeugs.
+place_file() {
+  local source="$1" target="$2" dir
+  dir="$(dirname "$target")"
+  if run_for_target "$dir" mkdir -p "$dir" \
+    && run_for_target "$dir" install -m 0755 "$source" "$target.neu" \
+    && run_for_target "$dir" mv -f "$target.neu" "$target"; then
+    return 0
+  fi
+  run_for_target "$dir" rm -f "$target.neu" || true
+  echo "!!! $target laesst sich nicht schreiben"
+  return 1
+}
+
+# Laedt eine JAR, prueft sie und ersetzt erst dann die vorhandene Datei.
+install_jar() {
+  local url="$1" target="$2" pattern="$3" sha="$4" resolved download="$WORK_DIR/download.jar"
+  resolved=$(resolve_download_url "$url" "$pattern") || {
+    echo "!!! GitHub-Release-Aufloesung fehlgeschlagen: $url (Asset-Pattern: ${pattern:-*.jar})"
+    return 1
+  }
+  [[ "$resolved" != "$url" ]] && echo "GitHub-Release aufgeloest: $resolved"
+  rm -f "$download"
+  if ! curl -fL -o "$download" "$resolved"; then
+    echo "!!! Download fehlgeschlagen: $resolved"
+    return 1
+  fi
+  if ! is_valid_jar "$download"; then
+    echo "!!! Heruntergeladene Datei ist keine gueltige JAR: $resolved"
+    return 1
+  fi
+  # Ein manipuliertes JAR mit gueltigem ZIP-Kopf liefe sonst als java -jar
+  # ueber Kundendateien (Scan 13.10.2026, S4-04).
+  verify_sha256 "$download" "$sha" || return 1
+  place_file "$download" "$target" || return 1
+  echo "$target heruntergeladen und validiert (ok)"
+}
+
 process_java_configs() {
-  local cfg cfg_root url target pattern sha resolved
+  local cfg cfg_root url target pattern sha
   for cfg in "$@"; do
     # Relative Zielpfade beziehen sich auf das Repo der Config (config/..),
     # nicht auf das Aufruf-CWD - analog zur Pfadaufloesung der Toolkits.
@@ -438,42 +554,18 @@ process_java_configs() {
       else
         if [[ -f "$target" ]]; then
           echo "!!! $target existiert, ist aber ungueltig oder hat eine andere Pruefsumme - lade neu ..."
-          sudo rm -f "$target"
         else
           echo "Lade $url -> $target ..."
         fi
-        resolved=$(resolve_download_url "$url" "$pattern") || {
-          echo "!!! GitHub-Release-Aufloesung fehlgeschlagen: $url (Asset-Pattern: ${pattern:-*.jar})"
-          echo "!!! WARNUNG: Deployment wird fortgesetzt. Datei bitte manuell bereitstellen: $target"
-          DOWNLOAD_WARNINGS=1
-          continue
+        install_jar "$url" "$target" "$pattern" "$sha" || {
+          if [[ -f "$target" ]]; then
+            echo "!!! WARNUNG: Die vorhandene Datei bleibt, entspricht aber nicht der Vorgabe: $target"
+            note_failure "$target (JAR, vorhandene Datei entspricht nicht der Vorgabe)"
+          else
+            echo "!!! WARNUNG: Der Lauf geht weiter. Datei bitte manuell bereitstellen: $target"
+            note_failure "$target (JAR)"
+          fi
         }
-        [[ "$resolved" != "$url" ]] && echo "GitHub-Release aufgeloest: $resolved"
-        sudo mkdir -p "$(dirname "$target")"
-        sudo curl -fL -o "$target" "$resolved" || {
-          echo "!!! Download fehlgeschlagen: $resolved"
-          echo "!!! WARNUNG: Deployment wird fortgesetzt. Datei bitte manuell bereitstellen: $target"
-          sudo rm -f "$target"
-          DOWNLOAD_WARNINGS=1
-          continue
-        }
-        if ! is_valid_jar "$target"; then
-          echo "!!! Heruntergeladene Datei ist keine gueltige JAR: $target"
-          echo "!!! WARNUNG: Deployment wird fortgesetzt. Datei bitte manuell bereitstellen: $target"
-          sudo rm -f "$target"
-          DOWNLOAD_WARNINGS=1
-          continue
-        fi
-        # Ein manipuliertes JAR mit gueltigem ZIP-Kopf liefe sonst als java -jar
-        # ueber Kundendateien (Scan 13.10.2026, S4-04).
-        if ! verify_sha256 "$target" "$sha"; then
-          echo "!!! WARNUNG: Deployment wird fortgesetzt. Datei bitte manuell bereitstellen: $target"
-          sudo rm -f "$target"
-          DOWNLOAD_WARNINGS=1
-          continue
-        fi
-        sudo chmod +x "$target"
-        echo "$target heruntergeladen und validiert (ok)"
       fi
     # Kein required-Filter: JARs mit hinterlegter url sind selbstinstallierend, und ein
     # optionales Werkzeug soll trotzdem bereitstehen. "required" beschreibt zur Laufzeit
@@ -513,7 +605,6 @@ is_valid_jar() {
 }
 
 declare -A SEEN_JAR
-DOWNLOAD_WARNINGS=0
 process_java_configs "${CONFIG_FILES[@]}"
 
 ###############################################################################
@@ -537,23 +628,9 @@ process_java_configs "${CONFIG_FILES[@]}"
 #
 # Wie bei den JARs gibt es keinen required-Filter: Was hier steht, ist
 # selbstinstallierend; ein optionales Werkzeug soll trotzdem bereitstehen.
-# Fehler brechen das Deployment nicht ab, sondern setzen DOWNLOAD_WARNINGS.
-
-# Fuehrt einen Befehl mit sudo aus, wenn der naechste existierende Elternordner
-# des Ziels nicht beschreibbar ist. So laufen Tests und Nutzer-Prefixe ohne root.
-run_for_target() {
-  local target="$1"
-  shift
-  local probe="$target"
-  while [[ ! -e "$probe" && "$probe" != "/" ]]; do
-    probe="$(dirname "$probe")"
-  done
-  if [[ -w "$probe" ]]; then
-    "$@"
-  else
-    sudo "$@"
-  fi
-}
+# Fehler brechen den Lauf nicht ab, die Schlusszeile nennt sie (note_failure).
+# Die Funktionen laufen links von "||", dort gilt "set -e" nicht: Jeder Schritt,
+# der scheitern kann, beendet sie selbst.
 
 # Fertig, wenn versionCommand laeuft und seine Ausgabe die erwartete Version enthaelt.
 installer_up_to_date() {
@@ -586,7 +663,7 @@ download_installer_source() {
 install_from_tarball() {
   local name="$1" url="$2" pattern="$3" sha="$4" member="$5" target="$6" tmp
   [[ -z "$member" || -z "$target" ]] && { echo "!!! $name: tarball braucht member und target"; return 1; }
-  tmp=$(mktemp -d)
+  tmp=$(mktemp -d -p "$WORK_DIR") || return 1
   download_installer_source "$url" "$pattern" "$tmp/archive" || { rm -rf "$tmp"; return 1; }
   verify_sha256 "$tmp/archive" "$sha" || { rm -rf "$tmp"; return 1; }
   mkdir -p "$tmp/x"
@@ -596,8 +673,7 @@ install_from_tarball() {
     rm -rf "$tmp"
     return 1
   fi
-  run_for_target "$target" mkdir -p "$(dirname "$target")"
-  run_for_target "$target" install -m 0755 "$tmp/x/$member" "$target"
+  place_file "$tmp/x/$member" "$target" || { rm -rf "$tmp"; return 1; }
   rm -rf "$tmp"
   echo "  $target installiert"
 }
@@ -605,9 +681,9 @@ install_from_tarball() {
 install_from_izpack() {
   local name="$1" url="$2" pattern="$3" sha="$4" install_path="$5" links_json="$6" tmp jar
   [[ -z "$install_path" ]] && { echo "!!! $name: izpack braucht installPath"; return 1; }
-  ensure_tool unzip unzip
-  ensure_tool java default-jre-headless
-  tmp=$(mktemp -d)
+  ensure_tool unzip unzip || return 1
+  ensure_tool java default-jre-headless || return 1
+  tmp=$(mktemp -d -p "$WORK_DIR") || return 1
   download_installer_source "$url" "$pattern" "$tmp/archive" || { rm -rf "$tmp"; return 1; }
   verify_sha256 "$tmp/archive" "$sha" || { rm -rf "$tmp"; return 1; }
   mkdir -p "$tmp/x"
@@ -620,7 +696,7 @@ install_from_izpack() {
     return 1
   fi
   # Unbeaufsichtigte IzPack-Installation: Zielordner vorgeben, Standardpakete.
-  cat > "$tmp/auto-install.xml" <<XML
+  cat > "$tmp/auto-install.xml" <<XML || return 1
 <AutomatedInstallation langpack="eng">
     <com.izforge.izpack.panels.htmlhello.HTMLHelloPanel id="welcome"/>
     <com.izforge.izpack.panels.target.TargetPanel id="install_dir">
@@ -631,7 +707,7 @@ install_from_izpack() {
     <com.izforge.izpack.panels.finish.FinishPanel id="finish"/>
 </AutomatedInstallation>
 XML
-  run_for_target "$install_path" mkdir -p "$(dirname "$install_path")"
+  run_for_target "$install_path" mkdir -p "$(dirname "$install_path")" || return 1
   if ! run_for_target "$install_path" java -jar "$jar" "$tmp/auto-install.xml" > "$tmp/install.log" 2>&1; then
     echo "!!! $name: IzPack-Installation fehlgeschlagen"
     tail -n 5 "$tmp/install.log"
@@ -646,8 +722,8 @@ XML
       echo "!!! $name: Linkziel fehlt nach der Installation: $link_target"
       return 1
     fi
-    run_for_target "$link_name" mkdir -p "$(dirname "$link_name")"
-    run_for_target "$link_name" ln -sfn "$link_target" "$link_name"
+    run_for_target "$link_name" mkdir -p "$(dirname "$link_name")" || return 1
+    run_for_target "$link_name" ln -sfn "$link_target" "$link_name" || return 1
     echo "  $link_name -> $link_target"
   done < <(echo "$links_json" | $JQ -r 'to_entries[]? | [.key, (.value | tostring)] | join("\u001f")')
   echo "  $install_path installiert"
@@ -694,13 +770,13 @@ process_installer_configs() {
         izpack)  install_from_izpack "$name" "$url" "$pattern" "$sha" "$install_path" "$links" ;;
         *)       echo "  [WARN] Unbekannter Installer-Typ '$type' fuer $name"; false ;;
       esac || {
-        echo "!!! WARNUNG: Deployment wird fortgesetzt. $name bitte manuell bereitstellen."
-        DOWNLOAD_WARNINGS=1
+        echo "!!! WARNUNG: Der Lauf geht weiter. $name bitte manuell bereitstellen."
+        note_failure "$name ($type)"
         continue
       }
       if [[ -n "$version_command" ]] && ! installer_up_to_date "$version_command" "$version"; then
         echo "!!! WARNUNG: $name installiert, aber '$version_command' meldet nicht Version $version"
-        DOWNLOAD_WARNINGS=1
+        note_failure "$name (meldet nicht Version $version)"
       fi
     done < <($JQ -c '.shellExecutables? // {} | to_entries[] | select(.value.install? and (.value.install | type == "object")) | {key: .key, value: .value.install}' "$cfg")
   done
@@ -755,9 +831,12 @@ for VENDOR_DIR in ${VENDOR_DIRS[@]+"${VENDOR_DIRS[@]}"}; do
   fi
 done
 
-if [[ "$DOWNLOAD_WARNINGS" -eq 1 ]]; then
-  echo "Alle definierten Abhaengigkeiten wurden geprueft."
-  echo "WARNUNG: Mindestens ein Download oder Installer ist fehlgeschlagen. Bitte betroffene Werkzeuge manuell bereitstellen."
+if ((${#FAILURES[@]}>0)); then
+  echo "FEHLER: ${#FAILURES[@]} Abhaengigkeit(en) nicht installiert - bitte von Hand bereitstellen (Meldungen oben):"
+  printf '  * %s\n' "${FAILURES[@]}"
+  if [[ "$STRICT" -eq 1 ]]; then
+    exit 3
+  fi
 else
   echo "Alle definierten Abhaengigkeiten wurden geprueft und installiert."
 fi
