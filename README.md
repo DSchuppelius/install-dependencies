@@ -6,10 +6,11 @@ Bash-Skript, das alle `*executables.json` unter `config/` und in den vendor-Pake
 
 * **Pfad-Auflösung** – Das Skript liegt in `installscript/install-dependencies.sh` und liest `../config/*executables.json` des einbindenden Repos sowie die `*executables.json` der Pakete unter `vendor/` (mit `--vendor-root <pfad>` zusätzlich die eines anderen Deployments).
 * **Requirement Check** – stellt sicher, dass [`jq`](https://stedolan.github.io/jq/) installiert ist.
-* **shellExecutables** – für jeden Eintrag mit Schlüssel `package` wird geprüft, ob das Debian‑/Ubuntu‑Paket bereits vorhanden ist; fehlende Pakete werden via `sudo apt-get install -y <package>` nachinstalliert.
-* **javaExecutables** – enthält Paare aus `url` und `path`. Existiert die Zieldatei nicht, lädt das Skript die Datei per `curl -L -o <path> <url>` herunter, prüft die ZIP/JAR-Magic-Bytes und, wenn das optionale Feld `sha256` gesetzt ist, die Prüfsumme: Bei Abweichung wird der Download verworfen (Warnung), eine schon vorhandene Datei mit anderer Prüfsumme wird neu geladen. Mit `sha256` gehört in `url` eine feste Download-Adresse, keine Release-Seite, die auf die jeweils neueste Version zeigt. Danach setzt das Skript die Ausführungsrechte (`chmod +x`). Relative `path`-Angaben werden relativ zum Repo der jeweiligen Config aufgelöst (`config/..`), nicht zum Aufruf-Verzeichnis.
-* **install** (Feld an einem `shellExecutables`-Eintrag) – für Werkzeuge, die weder apt noch eine einzelne JAR liefern. Ein eigener Abschnitt geht nicht, weil der Config-Loader an jedem Eintrag ein `path` verlangt. Das Objekt hat `type` (`tarball` oder `izpack`), `url`, optional `sha256` (Download wird bei Abweichung verworfen), `arch` (z. B. `x86_64`, andere Rechner überspringen den Eintrag) sowie `version` und `versionCommand` (liefert der Befehl die Version, ist nichts zu tun). `tarball` kopiert `member` aus dem Archiv nach `target` (0755). `izpack` entpackt das ZIP, startet das IzPack-Installer-JAR unbeaufsichtigt nach `installPath` (Java wird bei Bedarf als `default-jre-headless` installiert) und legt die Symlinks aus `links` an. Wie bei den JARs gibt es keinen `required`-Filter; Fehler setzen nur eine Warnung.
-* **GitHub-Releases** – zeigt `url` auf eine GitHub-Release-Seite (`…/releases`, `…/releases/latest` oder `…/releases/tag/<tag>`), wird das passende Asset automatisch über die GitHub-API aufgelöst. Die Asset-Auswahl steuert das optionale Feld `assetPattern` (Glob auf den Asset-Dateinamen, Default `*.jar`). Direkte Download-URLs (auch `…/releases/download/…`) werden unverändert genutzt. Gegen API-Rate-Limits kann die Umgebungsvariable `GITHUB_TOKEN` gesetzt werden.
+* **shellExecutables** – für jeden Eintrag mit Schlüssel `package` wird geprüft, ob das Debian‑/Ubuntu‑Paket bereits vorhanden ist; fehlende Pakete werden via `sudo apt-get install -y <package>` nachinstalliert. Andere Quellen über `installer`: `pip`, `pipx`, `npm`.
+* **javaExecutables** – enthält Paare aus `url` und `path`. Existiert die Zieldatei nicht, lädt das Skript sie in einen temporären Ordner, prüft die ZIP/JAR-Magic-Bytes und, wenn das optionale Feld `sha256` gesetzt ist, die Prüfsumme. Erst danach kommt sie an ihren Ort (umbenennen); scheitert etwas davon, bleibt eine vorhandene Datei stehen und die Schlusszeile nennt den Fehlschlag. Eine vorhandene Datei mit anderer Prüfsumme wird neu geladen. Mit `sha256` gehört in `url` eine feste Download-Adresse, keine Release-Seite, die auf die jeweils neueste Version zeigt. Danach setzt das Skript die Ausführungsrechte (`chmod +x`). Relative `path`-Angaben werden relativ zum Repo der jeweiligen Config aufgelöst (`config/..`), nicht zum Aufruf-Verzeichnis.
+* **install** (Feld an einem `shellExecutables`-Eintrag) – für Werkzeuge, die weder apt noch eine einzelne JAR liefern. Ein eigener Abschnitt geht nicht, weil der Config-Loader an jedem Eintrag ein `path` verlangt. Das Objekt hat `type` (`tarball` oder `izpack`), `url`, optional `sha256` (Download wird bei Abweichung verworfen), `arch` (z. B. `x86_64`, andere Rechner überspringen den Eintrag) sowie `version` und `versionCommand` (liefert der Befehl die Version, ist nichts zu tun). `tarball` kopiert `member` aus dem Archiv nach `target` (0755). `izpack` entpackt das ZIP, startet das IzPack-Installer-JAR unbeaufsichtigt nach `installPath` (Java wird bei Bedarf als `default-jre-headless` installiert) und legt die Symlinks aus `links` an. Wie bei den JARs gibt es keinen `required`-Filter.
+* **GitHub-Releases** – zeigt `url` auf eine GitHub-Release-Seite (`…/releases`, `…/releases/latest` oder `…/releases/tag/<tag>`), wird das passende Asset automatisch über die GitHub-API aufgelöst. Die Asset-Auswahl steuert das optionale Feld `assetPattern` (Glob auf den Asset-Dateinamen, Default `*.jar`). Direkte Download-URLs (auch `…/releases/download/…`) werden unverändert genutzt. Gegen API-Rate-Limits kann die Umgebungsvariable `GITHUB_TOKEN` gesetzt werden. Der Token geht über stdin an `curl`, nie über die Kommandozeile, und kein anderer Aufruf sieht ihn.
+* **Fehlschläge** – ein Paket oder Werkzeug, das sich nicht installieren lässt, bricht den Lauf nicht ab. Die Schlusszeile nennt alles, was fehlt; der Exit-Code bleibt 0, mit `--strict` ist er 3.
 
 ## Voraussetzungen
 
@@ -26,6 +27,17 @@ chmod +x install-dependencies.sh
 # Ausführen
 ./install-dependencies.sh
 ```
+
+| Option | Wirkung |
+| --- | --- |
+| `--all` | auch optionale Pakete (`required=false`) |
+| `--vendor-root PFAD` | zusätzlicher Baum mit eigenem `vendor/`, mehrfach angebbar |
+| `--strict` | Exit-Code 3, wenn etwas nicht installiert werden konnte |
+| `--help` | Hilfe |
+
+Exit-Codes: 0 = durchgelaufen, 1 = nicht ausführbar (`jq` oder Konfiguration fehlt), 2 = falscher Aufruf (auch: unbekannte Option), 3 = nur mit `--strict`. Aufrufer mit `set -e` lassen `--strict` weg oder werten den Exit-Code aus.
+
+Test mit Attrappen, ohne Netz und ohne root: `tests/test-install-dependencies.sh`.
 
 ### Beispiel-`executables.json`
 
